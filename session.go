@@ -50,6 +50,19 @@ var resultChanPool = sync.Pool{
 	},
 }
 
+// writeState coordinates cancellation between writeFrameInternal and sendLoop.
+type writeState struct {
+	mu       sync.Mutex
+	sending  bool
+	canceled bool
+}
+
+var writeStatePool = sync.Pool{
+	New: func() any {
+		return new(writeState)
+	},
+}
+
 // CLASSID identifies a frame's scheduling class.
 type CLASSID int
 
@@ -88,6 +101,8 @@ type writeRequest struct {
 	class  CLASSID
 	frame  Frame
 	seq    uint32
+	stream *stream
+	state  *writeState
 	result chan writeResult
 }
 
@@ -679,11 +694,23 @@ SHAPER_LOOP:
 // discardPendingWrites returns writeResult channels to the pool after discarding pending write requests.
 // It is called only after activeCall.Wait, when no in-flight writeFrameInternal
 // call can still receive a result from these requests.
+func recycleWriteState(ws *writeState) {
+	if ws == nil {
+		return
+	}
+	ws.mu.Lock()
+	ws.sending = false
+	ws.canceled = false
+	ws.mu.Unlock()
+	writeStatePool.Put(ws)
+}
+
 func (s *Session) discardPendingWrites() {
 	for {
 		select {
 		case req := <-s.shaper:
 			resultChanPool.Put(req.result)
+			recycleWriteState(req.state)
 		default:
 			goto drain_queue
 		}
@@ -697,6 +724,7 @@ drain_queue:
 		}
 
 		resultChanPool.Put(req.result)
+		recycleWriteState(req.state)
 	}
 }
 
@@ -749,6 +777,23 @@ EVENT_LOOP:
 					goto EVENT_LOOP
 				}
 
+				ws := request.state
+				if ws != nil {
+					ws.mu.Lock()
+					if ws.canceled {
+						ws.sending = false
+						ws.canceled = false
+						ws.mu.Unlock()
+						writeStatePool.Put(ws)
+						resultChanPool.Put(request.result)
+						continue
+					}
+					ws.sending = true
+				}
+				if request.stream != nil {
+					request.stream.numWritten.Add(uint32(len(request.frame.data)))
+				}
+
 				buf[0] = request.frame.ver
 				buf[1] = request.frame.cmd
 				binary.LittleEndian.PutUint16(buf[2:], uint16(len(request.frame.data)))
@@ -758,9 +803,15 @@ EVENT_LOOP:
 				if len(vec) > 0 {
 					vec[0] = buf[:headerSize]
 					vec[1] = request.frame.data
+					if ws != nil {
+						ws.mu.Unlock()
+					}
 					n, err = bw.WriteBuffers(vec)
 				} else {
 					copy(buf[headerSize:], request.frame.data)
+					if ws != nil {
+						ws.mu.Unlock()
+					}
 					n, err = s.conn.Write(buf[:headerSize+len(request.frame.data)])
 				}
 				if err == nil && n != headerSize+len(request.frame.data) {
@@ -824,6 +875,12 @@ func sendWriteRequest[T any](s *Session, req writeRequest, deadline <-chan T) er
 
 // writeFrameInternal queues a frame and waits for its write result or deadline.
 func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLASSID) (n int, err error) {
+	return writeFrameWithStream(s, f, deadline, class, nil)
+}
+
+// writeFrameWithStream queues a frame and optionally accounts written bytes on st
+// only once sendLoop actually begins transmitting the frame.
+func writeFrameWithStream[T any](s *Session, f Frame, deadline <-chan T, class CLASSID, st *stream) (n int, err error) {
 	if s.IsClosed() {
 		return 0, io.ErrClosedPipe
 	}
@@ -841,8 +898,11 @@ func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLA
 	}
 	defer s.activeCall.Done()
 
-	// Reuse a result channel to avoid allocating one for every frame.
+	// Reuse a result channel and writeState to avoid allocating one per frame.
 	resultCh := resultChanPool.Get().(chan writeResult)
+	ws := writeStatePool.Get().(*writeState)
+	ws.sending = false
+	ws.canceled = false
 
 	err = sendWriteRequest(
 		s,
@@ -850,6 +910,8 @@ func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLA
 			class:  class,
 			frame:  f,
 			seq:    s.requestID.Add(1),
+			stream: st,
+			state:  ws,
 			result: resultCh,
 		},
 		deadline,
@@ -865,6 +927,11 @@ func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLA
 	case <-s.done:
 	case <-s.writeDone:
 	case <-deadline:
+		ws.mu.Lock()
+		if !ws.sending {
+			ws.canceled = true
+		}
+		ws.mu.Unlock()
 	}
 
 	if s.IsClosed() {
@@ -875,11 +942,12 @@ func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLA
 		return 0, s.writeErr
 	}
 
-	// sendLoop may still deliver this request's result; keep the channel
-	// out of the pool to prevent another request from reusing it.
+	// sendLoop may still discard a canceled request or deliver a result for an
+	// in-progress write; keep resultCh and ws out of the pools here.
 	return 0, ErrTimeout
 
 recycle:
 	resultChanPool.Put(resultCh)
+	recycleWriteState(ws)
 	return
 }
